@@ -145,6 +145,10 @@ pub fn run(
                                 ThothError::Tui(format!("history reload failed: {e}"))
                             })?;
                             app.needs_history_reload = false;
+                        } else if app.needs_search_refresh {
+                            app.refresh_search(conn, now).map_err(|e| {
+                                ThothError::Tui(format!("history search failed: {e}"))
+                            })?;
                         }
                     }
                 }

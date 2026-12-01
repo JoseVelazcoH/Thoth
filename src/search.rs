@@ -101,6 +101,8 @@ pub fn is_filtered(command: &str, regexes: &[Regex]) -> bool {
 
 pub use crate::cli::SearchArgs;
 
+const SELECT_COLUMNS: &str = "c.id, c.timestamp, c.project, c.tags, c.exit_code, c.duration_ms, c.directory, c.command, c.session_id, c.workspace";
+
 const SECS_PER_DAY: i64 = 86_400;
 const MS_PER_SEC: i64 = 1_000;
 
@@ -113,6 +115,7 @@ pub enum ExitFilter {
     Any,
 }
 
+#[derive(Clone)]
 pub struct CommandRow {
     pub id: i64,
     pub timestamp: i64,
@@ -212,32 +215,12 @@ fn days_since_epoch(year: i64, month: i64, day: i64) -> i64 {
     era * 146_097 + doe - DAYS_FROM_EPOCH_TO_YEAR_ZERO
 }
 
-pub fn build_query(
+fn append_filters(
     args: &SearchArgs,
     now: i64,
-) -> Result<(String, Vec<Box<dyn ToSql>>), ThothError> {
-    let cols = "c.id, c.timestamp, c.project, c.tags, c.exit_code, c.duration_ms, c.directory, c.command, c.session_id, c.workspace";
-
-    let tokens: Vec<String> = match &args.query {
-        Some(q) => q
-            .split_whitespace()
-            .filter(|t| !t.is_empty())
-            .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
-            .collect(),
-        None => vec![],
-    };
-
-    let use_fts = !tokens.is_empty();
-
-    let mut fragments: Vec<String> = Vec::new();
-    let mut params: Vec<Box<dyn ToSql>> = Vec::new();
-
-    if use_fts {
-        let match_str = tokens.join(" ");
-        fragments.push("f.commands_fts MATCH ?".to_string());
-        params.push(Box::new(match_str));
-    }
-
+    fragments: &mut Vec<String>,
+    params: &mut Vec<Box<dyn ToSql>>,
+) -> Result<(), ThothError> {
     if let Some(ref p) = args.project {
         fragments.push("c.project LIKE ?".to_string());
         params.push(Box::new(format!("%{p}%")));
@@ -292,6 +275,37 @@ pub fn build_query(
         params.push(Box::new(tag.clone()));
     }
 
+    Ok(())
+}
+
+pub fn build_query(
+    args: &SearchArgs,
+    now: i64,
+) -> Result<(String, Vec<Box<dyn ToSql>>), ThothError> {
+    let cols = SELECT_COLUMNS;
+
+    let tokens: Vec<String> = match &args.query {
+        Some(q) => q
+            .split_whitespace()
+            .filter(|t| !t.is_empty())
+            .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
+            .collect(),
+        None => vec![],
+    };
+
+    let use_fts = !tokens.is_empty();
+
+    let mut fragments: Vec<String> = Vec::new();
+    let mut params: Vec<Box<dyn ToSql>> = Vec::new();
+
+    if use_fts {
+        let match_str = tokens.join(" ");
+        fragments.push("f.commands_fts MATCH ?".to_string());
+        params.push(Box::new(match_str));
+    }
+
+    append_filters(args, now, &mut fragments, &mut params)?;
+
     let limit = args.limit.unwrap_or(50) as i64;
     params.push(Box::new(limit));
 
@@ -312,13 +326,73 @@ pub fn build_query(
     Ok((sql, params))
 }
 
+/// Builds a substring query over command, directory and project for every
+/// whitespace-separated term in `terms`, combined with the filters in `args`.
+pub fn build_like_query(
+    args: &SearchArgs,
+    terms: &str,
+    now: i64,
+) -> Result<(String, Vec<Box<dyn ToSql>>), ThothError> {
+    let mut fragments: Vec<String> = Vec::new();
+    let mut params: Vec<Box<dyn ToSql>> = Vec::new();
+
+    for term in terms.split_whitespace() {
+        let pattern = format!("%{}%", escape_like(term));
+        fragments.push(
+            "(c.command LIKE ? ESCAPE '\\' OR c.directory LIKE ? ESCAPE '\\' OR c.project LIKE ? ESCAPE '\\')"
+                .to_string(),
+        );
+        for _ in 0..3 {
+            params.push(Box::new(pattern.clone()));
+        }
+    }
+
+    append_filters(args, now, &mut fragments, &mut params)?;
+    params.push(Box::new(args.limit.unwrap_or(50) as i64));
+
+    let where_clause = if fragments.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", fragments.join(" AND "))
+    };
+    let sql = format!(
+        "SELECT {SELECT_COLUMNS} FROM commands c{where_clause} ORDER BY c.timestamp DESC LIMIT ?"
+    );
+    Ok((sql, params))
+}
+
+fn escape_like(term: &str) -> String {
+    term.replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
+}
+
 pub fn execute(
     args: &SearchArgs,
     conn: &Connection,
     now: i64,
 ) -> Result<Vec<CommandRow>, ThothError> {
     let (sql, params) = build_query(args, now)?;
-    let mut stmt = conn.prepare(&sql)?;
+    run_query(conn, &sql, &params)
+}
+
+/// Substring search (not FTS) so results match what the fuzzy ranker accepts.
+pub fn execute_like(
+    args: &SearchArgs,
+    terms: &str,
+    conn: &Connection,
+    now: i64,
+) -> Result<Vec<CommandRow>, ThothError> {
+    let (sql, params) = build_like_query(args, terms, now)?;
+    run_query(conn, &sql, &params)
+}
+
+fn run_query(
+    conn: &Connection,
+    sql: &str,
+    params: &[Box<dyn ToSql>],
+) -> Result<Vec<CommandRow>, ThothError> {
+    let mut stmt = conn.prepare(sql)?;
     let rows = stmt.query_map(
         rusqlite::params_from_iter(params.iter().map(|p| p.as_ref())),
         |row| {

@@ -165,11 +165,13 @@ fn handle_history_insert_key(key: KeyEvent, app: &mut App, _now: i64) -> Outcome
         }
         KeyCode::Backspace => {
             app.query.pop();
+            app.needs_search_refresh = true;
             app.recompute();
             Outcome::Continue
         }
         KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
             app.query.push(c);
+            app.needs_search_refresh = true;
             app.recompute();
             Outcome::Continue
         }

@@ -176,6 +176,9 @@ pub struct App {
     pub fuzzy_query: String,
     pub cmdline: Option<String>,
     pub all_rows: Vec<CommandRow>,
+    pub base_rows: Vec<CommandRow>,
+    pub limit: usize,
+    pub needs_search_refresh: bool,
     pub filtered: Vec<usize>,
     pub selected: usize,
     pub filters: FilterState,
@@ -212,6 +215,9 @@ impl App {
             fuzzy_query: String::new(),
             cmdline: None,
             all_rows: vec![],
+            base_rows: vec![],
+            limit: TUI_LIMIT,
+            needs_search_refresh: false,
             filtered: vec![],
             selected: 0,
             filters: FilterState::new(),
@@ -358,8 +364,29 @@ impl App {
     }
 
     pub fn reload(&mut self, conn: &Connection, now: i64) -> Result<(), ThothError> {
-        let args = self.filters.to_search_args();
-        self.all_rows = crate::search::execute(&args, conn, now)?;
+        let mut args = self.filters.to_search_args();
+        args.limit = Some(self.limit);
+        self.base_rows = crate::search::execute(&args, conn, now)?;
+        self.refresh_search(conn, now)
+    }
+
+    /// Rebuilds `all_rows` from the preloaded newest rows plus, when a query is
+    /// typed, every older row in the database containing each query term as a
+    /// substring. Fuzzy-only (subsequence) matches stay limited to the
+    /// preloaded rows.
+    pub fn refresh_search(&mut self, conn: &Connection, now: i64) -> Result<(), ThothError> {
+        self.needs_search_refresh = false;
+        let mut rows = self.base_rows.clone();
+        let truncated = self.base_rows.len() >= self.limit;
+        if truncated && !self.query.trim().is_empty() {
+            let mut args = self.filters.to_search_args();
+            args.limit = Some(self.limit + self.base_rows.len());
+            let seen: std::collections::HashSet<i64> =
+                self.base_rows.iter().map(|r| r.id).collect();
+            let extra = crate::search::execute_like(&args, &self.query, conn, now)?;
+            rows.extend(extra.into_iter().filter(|r| !seen.contains(&r.id)));
+        }
+        self.all_rows = rows;
         self.recompute();
         Ok(())
     }
@@ -407,6 +434,7 @@ impl App {
         if changed {
             self.needs_history_reload = true;
         }
+        self.needs_search_refresh = true;
         self.recompute();
     }
 
@@ -442,6 +470,7 @@ impl App {
         if changed {
             self.needs_history_reload = true;
         }
+        self.needs_search_refresh = true;
         self.recompute();
     }
 
@@ -1392,5 +1421,81 @@ mod tests {
         app.edit_commit();
         assert!(app.edit.is_none());
         assert_eq!(app.pending_edit, Some((42, "corrected cmd".to_string())));
+    }
+
+    #[test]
+    fn query_finds_commands_older_than_preload_limit() {
+        let conn = make_conn();
+        seed(&conn, "kubectl rollout restart", 1);
+        for i in 0..5 {
+            seed(&conn, &format!("echo {i}"), 100 + i);
+        }
+        let mut app = App::new();
+        app.limit = 3;
+        app.reload(&conn, 9999).unwrap();
+        assert_eq!(app.all_rows.len(), 3);
+
+        app.query = "kubectl".into();
+        app.refresh_search(&conn, 9999).unwrap();
+
+        assert_eq!(app.filtered.len(), 1);
+        assert_eq!(
+            app.all_rows[app.filtered[0]].command,
+            "kubectl rollout restart"
+        );
+    }
+
+    #[test]
+    fn clearing_query_restores_preloaded_rows() {
+        let conn = make_conn();
+        seed(&conn, "kubectl rollout restart", 1);
+        for i in 0..5 {
+            seed(&conn, &format!("echo {i}"), 100 + i);
+        }
+        let mut app = App::new();
+        app.limit = 3;
+        app.reload(&conn, 9999).unwrap();
+        app.query = "kubectl".into();
+        app.refresh_search(&conn, 9999).unwrap();
+        app.query.clear();
+        app.refresh_search(&conn, 9999).unwrap();
+        assert_eq!(app.all_rows.len(), 3);
+        assert_eq!(app.filtered.len(), 3);
+    }
+
+    #[test]
+    fn query_does_not_duplicate_rows_already_preloaded() {
+        let conn = make_conn();
+        seed(&conn, "echo old", 1);
+        seed(&conn, "echo new", 2);
+        let mut app = App::new();
+        app.limit = 1;
+        app.reload(&conn, 9999).unwrap();
+        app.query = "echo".into();
+        app.refresh_search(&conn, 9999).unwrap();
+        assert_eq!(app.all_rows.len(), 2);
+    }
+
+    #[test]
+    fn query_search_respects_dsl_filters() {
+        let conn = make_conn();
+        seed(&conn, "kubectl get pods", 1);
+        conn.execute(
+            "INSERT INTO commands(command, directory, project, session_id, timestamp, exit_code, duration_ms, tags) \
+             VALUES('kubectl apply', '/tmp', 'other', 's1', 2, 0, 100, '[]')",
+            [],
+        )
+        .unwrap();
+        for i in 0..3 {
+            seed(&conn, &format!("echo {i}"), 100 + i);
+        }
+        let mut app = App::new();
+        app.limit = 2;
+        app.filters.project = Some("other".into());
+        app.reload(&conn, 9999).unwrap();
+        app.query = "kubectl".into();
+        app.refresh_search(&conn, 9999).unwrap();
+        assert_eq!(app.filtered.len(), 1);
+        assert_eq!(app.all_rows[app.filtered[0]].command, "kubectl apply");
     }
 }
