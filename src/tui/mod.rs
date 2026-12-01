@@ -150,6 +150,13 @@ pub fn run(
                 }
             }
         }
+
+        if app.needs_search_refresh
+            && !ct_event::poll(std::time::Duration::ZERO)
+                .map_err(|e| ThothError::Tui(format!("event poll failed: {e}")))?
+        {
+            app.refresh_search_or_preload(conn, now);
+        }
     }
 
     drop(_guard);
