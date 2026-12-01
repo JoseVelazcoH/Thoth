@@ -250,10 +250,7 @@ fn render_preview(frame: &mut Frame, area: ratatui::layout::Rect, app: &App, now
     let max_val_w = inner.width.saturating_sub(12) as usize;
 
     let lines = vec![
-        Line::from(vec![Span::styled(
-            display_command(&row.command),
-            cmd_style,
-        )]),
+        Line::from(vec![Span::styled(display_command(&row.command), cmd_style)]),
         Line::from(vec![
             Span::styled("project   ", label_style),
             Span::styled(truncate(&row.project, max_val_w), project_style),
@@ -371,9 +368,15 @@ fn render_history_pane(
         })
         .collect();
 
-    let rows: Vec<Row> = ordered
-        .iter()
-        .map(|&fi| {
+    let pad = if is_bottom {
+        (inner_list_area.height.saturating_sub(1) as usize).saturating_sub(ordered.len())
+    } else {
+        0
+    };
+
+    let rows: Vec<Row> = std::iter::repeat_with(|| Row::new(Vec::<Cell>::new()))
+        .take(pad)
+        .chain(ordered.iter().map(|&fi| {
             let row = &app.all_rows[fi];
             let cells: Vec<Cell> = columns
                 .iter()
@@ -388,7 +391,7 @@ fn render_history_pane(
                 })
                 .collect();
             Row::new(cells)
-        })
+        }))
         .collect();
 
     let table_header_style = Style::default()
@@ -415,11 +418,16 @@ fn render_history_pane(
         table_state.select(None);
     } else {
         let display_idx = if is_bottom {
-            app.filtered.len() - 1 - app.selected
+            pad + app.filtered.len() - 1 - app.selected
         } else {
             app.selected
         };
         table_state.select(Some(display_idx));
+    }
+    let visible = inner_list_area.height.saturating_sub(1) as usize;
+    let max_offset = (pad + app.filtered.len()).saturating_sub(visible);
+    if table_state.offset() > max_offset {
+        *table_state.offset_mut() = max_offset;
     }
     frame.render_stateful_widget(table, inner_list_area, table_state);
 }
