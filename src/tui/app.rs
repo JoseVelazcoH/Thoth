@@ -391,6 +391,16 @@ impl App {
         Ok(())
     }
 
+    /// Like `refresh_search`, but on a database error falls back to the
+    /// preloaded rows so the TUI keeps running.
+    pub fn refresh_search_or_preload(&mut self, conn: &Connection, now: i64) {
+        if self.refresh_search(conn, now).is_err() {
+            self.needs_search_refresh = false;
+            self.all_rows = self.base_rows.clone();
+            self.recompute();
+        }
+    }
+
     pub fn reload_workspaces(&mut self, conn: &Connection) -> Result<(), ThothError> {
         self.workspaces = crate::workspaces::list_workspaces(conn)?;
         let max = self.workspaces.len().saturating_sub(1);
@@ -1497,5 +1507,38 @@ mod tests {
         app.refresh_search(&conn, 9999).unwrap();
         assert_eq!(app.filtered.len(), 1);
         assert_eq!(app.all_rows[app.filtered[0]].command, "kubectl apply");
+    }
+
+    #[test]
+    fn blank_query_returns_to_preload() {
+        let conn = make_conn();
+        seed(&conn, "kubectl rollout restart", 1);
+        for i in 0..5 {
+            seed(&conn, &format!("echo {i}"), 100 + i);
+        }
+        let mut app = App::new();
+        app.limit = 3;
+        app.reload(&conn, 9999).unwrap();
+        app.query = "   ".into();
+        app.refresh_search(&conn, 9999).unwrap();
+        assert_eq!(app.all_rows.len(), 3);
+    }
+
+    #[test]
+    fn refresh_search_or_preload_falls_back_on_db_error() {
+        let conn = make_conn();
+        for i in 0..4 {
+            seed(&conn, &format!("echo {i}"), 100 + i);
+        }
+        let mut app = App::new();
+        app.limit = 2;
+        app.reload(&conn, 9999).unwrap();
+        conn.execute_batch("DROP TABLE commands;").ok();
+        app.query = "echo".into();
+        app.needs_search_refresh = true;
+        app.refresh_search_or_preload(&conn, 9999);
+        assert!(!app.needs_search_refresh);
+        assert_eq!(app.all_rows.len(), 2);
+        assert_eq!(app.filtered.len(), 2);
     }
 }

@@ -377,6 +377,8 @@ pub fn execute(
 }
 
 /// Substring search (not FTS) so results match what the fuzzy ranker accepts.
+/// It ignores tags and nucleo atom syntax (`^`, `$`, `'`, `!`), and is only
+/// ASCII case-insensitive.
 pub fn execute_like(
     args: &SearchArgs,
     terms: &str,
@@ -1207,5 +1209,53 @@ mod tests {
             .collect();
         assert_eq!(visible.len(), 1);
         assert_eq!(visible[0].command, "ls -la");
+    }
+
+    #[test]
+    fn escape_like_escapes_wildcards_and_backslash() {
+        assert_eq!(escape_like("a%b_c\\d"), "a\\%b\\_c\\\\d");
+        assert_eq!(escape_like("plain"), "plain");
+    }
+
+    #[test]
+    fn build_like_query_ands_terms_and_escapes_params() {
+        let args = default_args();
+        let (sql, params) = build_like_query(&args, "50% a_b", 0).unwrap();
+        assert_eq!(sql.matches("c.command LIKE ?").count(), 2);
+        assert!(sql.contains(" AND "));
+        assert!(sql.contains("ESCAPE"));
+        assert_eq!(params.len(), 7);
+    }
+
+    #[test]
+    fn build_like_query_blank_terms_has_no_where() {
+        let args = default_args();
+        let (sql, params) = build_like_query(&args, "  ", 0).unwrap();
+        assert!(!sql.contains("WHERE"));
+        assert_eq!(params.len(), 1);
+    }
+
+    #[test]
+    fn execute_like_treats_wildcards_literally() {
+        let mut conn = crate::database::connect_memory().unwrap();
+        crate::database::apply_migrations(&mut conn).unwrap();
+        for (cmd, ts) in [("echo 100%", 1), ("echo 100x", 2), ("a_b", 3), ("axb", 4)] {
+            conn.execute(
+                "INSERT INTO commands(command, directory, project, session_id, timestamp, exit_code, duration_ms, tags) \
+                 VALUES(?1, '/tmp', 'p', 's1', ?2, 0, 100, '[]')",
+                rusqlite::params![cmd, ts],
+            )
+            .unwrap();
+        }
+        let args = default_args();
+        let pct = execute_like(&args, "100%", &conn, 0).unwrap();
+        assert_eq!(pct.len(), 1);
+        assert_eq!(pct[0].command, "echo 100%");
+        let us = execute_like(&args, "a_b", &conn, 0).unwrap();
+        assert_eq!(us.len(), 1);
+        let both = execute_like(&args, "echo 100", &conn, 0).unwrap();
+        assert_eq!(both.len(), 2);
+        let none = execute_like(&args, "echo a_b", &conn, 0).unwrap();
+        assert!(none.is_empty());
     }
 }

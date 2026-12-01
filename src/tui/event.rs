@@ -494,6 +494,17 @@ mod tests {
     }
 
     #[test]
+    fn typing_and_backspace_flag_search_refresh() {
+        let mut app = app_with_rows();
+        assert!(!app.needs_search_refresh);
+        handle_key(key(KeyCode::Char('g')), &mut app, NOW);
+        assert!(app.needs_search_refresh);
+        app.needs_search_refresh = false;
+        handle_key(key(KeyCode::Backspace), &mut app, NOW);
+        assert!(app.needs_search_refresh);
+    }
+
+    #[test]
     fn history_insert_typing_still_filters_regression() {
         let mut app = app_with_rows();
         assert_eq!(app.mode, Mode::Insert);

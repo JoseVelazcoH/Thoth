@@ -145,14 +145,17 @@ pub fn run(
                                 ThothError::Tui(format!("history reload failed: {e}"))
                             })?;
                             app.needs_history_reload = false;
-                        } else if app.needs_search_refresh {
-                            app.refresh_search(conn, now).map_err(|e| {
-                                ThothError::Tui(format!("history search failed: {e}"))
-                            })?;
                         }
                     }
                 }
             }
+        }
+
+        if app.needs_search_refresh
+            && !ct_event::poll(std::time::Duration::ZERO)
+                .map_err(|e| ThothError::Tui(format!("event poll failed: {e}")))?
+        {
+            app.refresh_search_or_preload(conn, now);
         }
     }
 
